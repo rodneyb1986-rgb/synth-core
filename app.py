@@ -6,7 +6,8 @@ from typing import Optional
 
 import torch
 from torch import nn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends
+from lab_api import make_router, require_admin
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
@@ -18,7 +19,8 @@ CORPUS = DATA_DIR / "training.txt"
 DEVICE = torch.device("cpu")
 TRAIN_LOCK = threading.Lock()
 
-app = FastAPI(title="SYNTH Core 0.1", description="Original randomly initialized character-level neural learner.")
+app = FastAPI(title="SYNTH Core 2.0", description="Legacy GRU and separate bounded learning lab.")
+app.include_router(make_router(DATA_DIR))
 
 class TinyLanguageNet(nn.Module):
     """Small character-level GRU. All weights are initialized from scratch."""
@@ -42,6 +44,7 @@ class Synth:
         self.itos = {}
         self.steps = 0
         self.loss = None
+        self.checkpoint_error = False
         self.load_checkpoint()
 
     def prepare(self, text: str):
@@ -72,6 +75,9 @@ class Synth:
             self.steps = ckpt.get("steps", 0)
             self.loss = ckpt.get("loss")
         except Exception as exc:
+            self.checkpoint_error = True
+            self.model = None
+            self.optimizer = None
             print("Checkpoint load failed:", exc)
 
     def save(self):
@@ -83,11 +89,18 @@ class Synth:
             "optimizer": self.optimizer.state_dict(),
             "steps": self.steps,
             "loss": self.loss
-        }, CHECKPOINT)
+        }, CHECKPOINT.with_suffix(".tmp"))
+        os.replace(CHECKPOINT.with_suffix(".tmp"), CHECKPOINT)
 
     def train(self, text: str, steps: int = 100, seq_len: int = 64, batch_size: int = 16):
-        if self.model is None or sorted(set(text)) != self.vocab:
+        if self.checkpoint_error:
+            raise ValueError("Legacy checkpoint failed to load. Restore a verified backup before training.")
+        if len(text) <= seq_len + 1:
+            raise ValueError(f"Training corpus needs more than {seq_len+1} characters.")
+        if self.model is None:
             self.prepare(text)
+        elif not set(text).issubset(self.stoi):
+            raise ValueError("New characters would reset the legacy model. Existing weights preserved; use compatible text.")
         encoded = torch.tensor([self.stoi[c] for c in text], dtype=torch.long)
         if len(encoded) <= seq_len + 1:
             raise ValueError(f"Training corpus needs more than {seq_len+1} characters.")
@@ -129,11 +142,11 @@ class Synth:
 synth = Synth()
 
 class TrainRequest(BaseModel):
-    text: Optional[str] = None
-    steps: int = Field(default=100, ge=1, le=2000)
+    text: Optional[str] = Field(default=None, max_length=100000)
+    steps: int = Field(default=100, ge=1, le=500)
 
 class GenerateRequest(BaseModel):
-    prompt: str = Field(default="SYNTH: ")
+    prompt: str = Field(default="SYNTH: ", max_length=1000)
     max_chars: int = Field(default=250, ge=1, le=1000)
     temperature: float = Field(default=0.8, ge=0.05, le=2.0)
 
@@ -147,20 +160,20 @@ body{font-family:system-ui;background:#0b1020;color:#eef2ff;max-width:850px;marg
 textarea,input{box-sizing:border-box;width:100%;background:#0b1020;color:#fff;border:1px solid #394967;border-radius:8px;padding:12px}
 button{background:#4d8dff;color:white;border:0;border-radius:8px;padding:12px 18px;margin-top:10px;font-weight:700}
 pre{white-space:pre-wrap;overflow-wrap:anywhere}.muted{color:#aab8d4}
-</style></head><body><h1>🧠 SYNTH Core 0.1</h1>
+</style></head><body><h1>SYNTH Core — Legacy GRU</h1><p><a style="color:#9fe7bc" href="/lab">Open 2.0 learning lab</a></p><label>Administrator token</label><input id="token" type="password" autocomplete="off">
 <p class="muted">Original character-level neural network. Random initialization; no pretrained model.</p>
 <div class="card"><h2>Train</h2><p>Paste a text corpus (at least a few hundred characters).</p>
 <textarea id="corpus" rows="8" placeholder="Training text goes here..."></textarea>
-<label>Training steps (100–500 is a good first test)</label><input id="steps" type="number" value="100" min="1" max="2000">
+<label>Training steps (100–500; existing vocabulary only)</label><input id="steps" type="number" value="100" min="1" max="500">
 <button onclick="train()">Train SYNTH</button><pre id="trainout"></pre></div>
 <div class="card"><h2>Generate</h2><input id="prompt" value="SYNTH: "><button onclick="generate()">Generate text</button><pre id="out"></pre></div>
 <div class="card"><h2>Status</h2><button onclick="status()">Refresh status</button><pre id="status"></pre></div>
 <script>
 async function train(){let t=document.getElementById('corpus').value;let s=Number(document.getElementById('steps').value);
 document.getElementById('trainout').textContent='Training…';
-let r=await fetch('/api/train',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:t,steps:s})});
+let r=await fetch('/api/train',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+document.getElementById('token').value},body:JSON.stringify({text:t,steps:s})});
 document.getElementById('trainout').textContent=await r.text();}
-async function generate(){let p=document.getElementById('prompt').value;let r=await fetch('/api/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:p,max_chars:300})});let j=await r.json();document.getElementById('out').textContent=j.text||j.detail;}
+async function generate(){let p=document.getElementById('prompt').value;let r=await fetch('/api/generate',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+document.getElementById('token').value},body:JSON.stringify({prompt:p,max_chars:300})});let j=await r.json();document.getElementById('out').textContent=j.text||j.detail;}
 async function status(){let r=await fetch('/api/status');document.getElementById('status').textContent=JSON.stringify(await r.json(),null,2);}
 status();
 </script></body></html>
@@ -170,9 +183,9 @@ status();
 def status():
     return {"name":"SYNTH Core 0.1","model_initialized":synth.model is not None,
             "vocabulary_size":len(synth.vocab),"training_steps":synth.steps,
-            "last_loss":synth.loss,"device":"CPU","pretrained_weights":False}
+            "last_loss":synth.loss,"checkpoint_load_failed":synth.checkpoint_error,"device":"CPU","pretrained_weights":False}
 
-@app.post("/api/train")
+@app.post("/api/train", dependencies=[Depends(require_admin)])
 def train(req: TrainRequest):
     text = req.text
     if not text and CORPUS.exists():
@@ -182,14 +195,17 @@ def train(req: TrainRequest):
     with TRAIN_LOCK:
         try:
             loss = synth.train(text, steps=req.steps)
-            CORPUS.write_text(text, encoding="utf-8")
+            CORPUS.with_suffix(".tmp").write_text(text, encoding="utf-8")
+            os.replace(CORPUS.with_suffix(".tmp"), CORPUS)
             return {"status":"trained","steps_total":synth.steps,"last_loss":loss,"checkpoint_saved":True}
         except Exception as exc:
             raise HTTPException(400, str(exc))
 
-@app.post("/api/generate")
+@app.post("/api/generate", dependencies=[Depends(require_admin)])
 def generate(req: GenerateRequest):
     try:
-        return {"text":synth.generate(req.prompt, req.max_chars, req.temperature)}
+        with TRAIN_LOCK:
+            return {"text":synth.generate(req.prompt, req.max_chars, req.temperature)}
     except Exception as exc:
         raise HTTPException(400, str(exc))
+
