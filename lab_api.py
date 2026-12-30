@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 from learning_lab import Lab
+from postgres_lab import PostgresLab, StorageUnavailable
 
 def require_admin(authorization: str = Header(default="")):
     secret = os.getenv("SYNTH_ADMIN_TOKEN", "")
@@ -38,8 +39,24 @@ def make_router(data_dir):
         nonlocal lab
         with init_lock:
             if lab is None:
-                lab = Lab(Path(data_dir)/"synth_lab_v2.sqlite3")
+                dsn = os.getenv("SYNTH_DATABASE_URL", "").strip()
+                if dsn:
+                    try:
+                        lab = PostgresLab(dsn)
+                    except Exception:
+                        # Never leak connection credentials or silently use an ephemeral DB.
+                        raise HTTPException(503, "PostgreSQL storage unavailable; verify configuration.") from None
+                elif os.getenv("SYNTH_REQUIRE_POSTGRES", "").lower() in ("1", "true", "yes"):
+                    raise HTTPException(503, "Configure SYNTH_DATABASE_URL for persistent storage.")
+                else:
+                    lab = Lab(Path(data_dir)/"synth_lab_v2.sqlite3")
         return lab
+
+    def invoke(method, *args):
+        try:
+            return getattr(get_lab(), method)(*args)
+        except StorageUnavailable:
+            raise HTTPException(503, "PostgreSQL storage unavailable; retry later.") from None
 
     @router.get("/lab", response_class=HTMLResponse)
     def dashboard():
@@ -47,14 +64,17 @@ def make_router(data_dir):
 
     @router.get("/api/v2/status", dependencies=[Depends(require_admin)])
     def status():
-        return get_lab().status()
+        store = get_lab()
+        result = invoke("status")
+        result["storage"] = "postgresql" if isinstance(store, PostgresLab) else "sqlite"
+        return result
 
     @router.post("/api/v2/cycle", dependencies=[Depends(require_admin)])
     def cycle():
         if not run_lock.acquire(blocking=False):
             raise HTTPException(409, "A training cycle is already active.")
         try:
-            return get_lab().cycle()
+            return invoke("cycle")
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         finally:
@@ -65,7 +85,7 @@ def make_router(data_dir):
         if not run_lock.acquire(blocking=False):
             raise HTTPException(409, "Training is active.")
         try:
-            return get_lab().rollback(req.version)
+            return invoke("rollback", req.version)
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
         finally:
@@ -76,7 +96,7 @@ def make_router(data_dir):
         if not req.note.strip() or not req.source.strip():
             raise HTTPException(422, "Note and source must not be blank.")
         try:
-            return get_lab().remember(req.note.strip(), req.source.strip())
+            return invoke("remember", req.note.strip(), req.source.strip())
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 
@@ -84,10 +104,10 @@ def make_router(data_dir):
     def recall(req: RecallInput):
         if not req.query.strip():
             raise HTTPException(422, "Query must not be blank.")
-        return {"matches": get_lab().recall(req.query.strip())}
+        return {"matches": invoke("recall", req.query.strip())}
 
     @router.post("/api/v2/generate", dependencies=[Depends(require_admin)])
     def generate(req: PromptInput):
-        return {"continuation": get_lab().generate(req.prompt)}
+        return {"continuation": invoke("generate", req.prompt)}
 
     return router

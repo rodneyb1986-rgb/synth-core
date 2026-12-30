@@ -104,19 +104,30 @@ class Lab:
     def __init__(self, path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.initialize()
+
+    def initialize(self):
         with self.connect() as db:
-            db.executescript("""
+            self.create_schema(db)
+            self.lock(db)
+            if not db.execute("SELECT 1 FROM state WHERE key='active'").fetchone():
+                model = blank()
+                metrics = {"validation": evaluate(model, "validation"), "test": evaluate(model, "test"), "audit": evaluate(model, "audit")}
+                version = db.execute("INSERT INTO versions(model,metrics) VALUES(?,?) RETURNING id", (json.dumps(model), json.dumps(metrics))).fetchone()["id"]
+                db.execute("INSERT INTO state VALUES('active',?)", (version,))
+
+    def create_schema(self, db):
+        db.executescript("""
             CREATE TABLE IF NOT EXISTS versions(id INTEGER PRIMARY KEY, parent INTEGER, model TEXT NOT NULL, metrics TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP);
             CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS trials(id INTEGER PRIMARY KEY, parent INTEGER NOT NULL, accepted INTEGER NOT NULL, report TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP);
             CREATE TABLE IF NOT EXISTS memory(id INTEGER PRIMARY KEY, note TEXT NOT NULL, source TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP);
             """)
-            db.execute("BEGIN IMMEDIATE")
-            if not db.execute("SELECT 1 FROM state WHERE key='active'").fetchone():
-                model = blank()
-                metrics = {"validation": evaluate(model, "validation"), "test": evaluate(model, "test"), "audit": evaluate(model, "audit")}
-                cursor = db.execute("INSERT INTO versions(model,metrics) VALUES(?,?)", (json.dumps(model), json.dumps(metrics)))
-                db.execute("INSERT INTO state VALUES('active',?)", (cursor.lastrowid,))
+    def lock(self, db):
+        db.execute("BEGIN IMMEDIATE")
+
+    def match_sql(self):
+        return "instr(lower(note),lower(?))>0"
 
     @contextmanager
     def connect(self):
@@ -142,14 +153,14 @@ class Lab:
             for row in recent:
                 row["report"] = json.loads(row["report"])
             return {"active": version, "level": model["level"], "order": model["order"], "metrics": metrics,
-                    "rounds": db.execute("SELECT count(*) FROM trials").fetchone()[0], "max_rounds": MAX_ROUNDS,
-                    "memory_count": db.execute("SELECT count(*) FROM memory").fetchone()[0],
+                    "rounds": db.execute("SELECT count(*) AS n FROM trials").fetchone()["n"], "max_rounds": MAX_ROUNDS,
+                    "memory_count": db.execute("SELECT count(*) AS n FROM memory").fetchone()["n"],
                     "checkpoints": history, "recent_trials": recent}
 
     def cycle(self):
         with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            trial = db.execute("SELECT count(*) FROM trials").fetchone()[0]
+            self.lock(db)
+            trial = db.execute("SELECT count(*) AS n FROM trials").fetchone()["n"]
             if trial >= MAX_ROUNDS:
                 raise ValueError("Training budget exhausted; review existing results.")
             parent, model, metrics = self.active(db)
@@ -175,16 +186,16 @@ class Lab:
                       "candidates": [{"order": o, "validation_loss": m["loss"]} for m,o in candidates],
                       "before": metrics, "after": {"validation": validation, "test": test, "audit": evaluate(model, "audit")}, "active": parent}
             if accepted:
-                cursor = db.execute("INSERT INTO versions(parent,model,metrics) VALUES(?,?,?)",
-                                    (parent, json.dumps(model), json.dumps(report["after"])))
-                report["active"] = cursor.lastrowid
-                db.execute("UPDATE state SET value=? WHERE key='active'", (cursor.lastrowid,))
+                version = db.execute("INSERT INTO versions(parent,model,metrics) VALUES(?,?,?) RETURNING id",
+                                    (parent, json.dumps(model), json.dumps(report["after"]))).fetchone()["id"]
+                report["active"] = version
+                db.execute("UPDATE state SET value=? WHERE key='active'", (version,))
             db.execute("INSERT INTO trials(parent,accepted,report) VALUES(?,?,?)", (parent,int(accepted),json.dumps(report)))
             return report
 
     def rollback(self, version):
         with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            self.lock(db)
             if not db.execute("SELECT 1 FROM versions WHERE id=?", (version,)).fetchone():
                 raise ValueError("Unknown checkpoint")
             db.execute("UPDATE state SET value=? WHERE key='active'", (version,))
@@ -192,15 +203,15 @@ class Lab:
 
     def remember(self, note, source):
         with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            if db.execute("SELECT count(*) FROM memory").fetchone()[0] >= MAX_MEMORIES:
+            self.lock(db)
+            if db.execute("SELECT count(*) AS n FROM memory").fetchone()["n"] >= MAX_MEMORIES:
                 raise ValueError("Memory capacity reached")
-            cursor = db.execute("INSERT INTO memory(note,source) VALUES(?,?)", (note,source))
-            return {"id": cursor.lastrowid, "verification": "user-supplied, unverified"}
+            version = db.execute("INSERT INTO memory(note,source) VALUES(?,?) RETURNING id", (note,source)).fetchone()["id"]
+            return {"id": version, "verification": "user-supplied, unverified"}
 
     def recall(self, query):
         with self.connect() as db:
-            return [dict(r) for r in db.execute("SELECT id,note,source,created FROM memory WHERE instr(lower(note),lower(?))>0 ORDER BY id DESC LIMIT 20", (query,))]
+            return [dict(r) for r in db.execute(f"SELECT id,note,source,created FROM memory WHERE {self.match_sql()} ORDER BY id DESC LIMIT 20", (query,))]
 
     def generate(self, prompt):
         with self.connect() as db:

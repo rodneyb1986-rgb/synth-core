@@ -69,7 +69,7 @@ class ApiTests(unittest.TestCase):
         app.include_router(make_router(self.tmp.name))
         self.client=TestClient(app)
         self.token="test-only-credential-123456789"
-        self.env=patch.dict(os.environ,{"SYNTH_ADMIN_TOKEN":self.token})
+        self.env=patch.dict(os.environ,{"SYNTH_ADMIN_TOKEN":self.token,"SYNTH_DATABASE_URL":"","SYNTH_REQUIRE_POSTGRES":""})
         self.env.start()
         self.headers={"Authorization":"Bearer "+self.token}
     def tearDown(self):
@@ -97,6 +97,19 @@ class ApiTests(unittest.TestCase):
         self.assertIn("continuation",post("generate",{"prompt":"the blue"}))
         self.assertEqual(post("rollback",{"version":start})["active"],start)
         self.assertEqual(len(post("recall",{"query":"triangle"})["matches"]),1)
+    def test_required_postgres_fails_closed(self):
+        with patch.dict(os.environ, {"SYNTH_REQUIRE_POSTGRES":"1"}):
+            response = self.client.get("/api/v2/status",headers=self.headers)
+        self.assertEqual(response.status_code,503)
+        self.assertFalse((Path(self.tmp.name)/"synth_lab_v2.sqlite3").exists())
+
+    def test_postgres_connection_failure_fails_closed(self):
+        with patch.dict(os.environ, {"SYNTH_DATABASE_URL":"postgresql://invalid:dummy@localhost:1/db"}):
+            response = self.client.get("/api/v2/status",headers=self.headers)
+        self.assertEqual(response.status_code,503)
+        self.assertNotIn("dummy",response.text)
+        self.assertFalse((Path(self.tmp.name)/"synth_lab_v2.sqlite3").exists())
+
     def test_invalid_inputs(self):
         for path,data in [("memory",{"note":" ","source":"test"}),("recall",{"query":""}),("rollback",{"version":0}),("generate",{"prompt":"x"*301})]:
             self.assertEqual(self.client.post("/api/v2/"+path,json=data,headers=self.headers).status_code,422)
