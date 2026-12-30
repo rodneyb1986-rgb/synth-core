@@ -1,11 +1,8 @@
 import os
-import json
 import threading
 from pathlib import Path
 from typing import Optional
 
-import torch
-from torch import nn
 from fastapi import FastAPI, HTTPException, Depends
 from lab_api import make_router, require_admin
 from fastapi.responses import HTMLResponse
@@ -16,130 +13,22 @@ DATA_DIR = Path(os.getenv("SYNTH_DATA_DIR", APP_DIR / "data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 CHECKPOINT = DATA_DIR / "synth_checkpoint.pt"
 CORPUS = DATA_DIR / "training.txt"
-DEVICE = torch.device("cpu")
 TRAIN_LOCK = threading.Lock()
 
 app = FastAPI(title="SYNTH Core 2.0", description="Legacy GRU and separate bounded learning lab.")
 app.include_router(make_router(DATA_DIR))
 
-class TinyLanguageNet(nn.Module):
-    """Small character-level GRU. All weights are initialized from scratch."""
-    def __init__(self, vocab_size: int, embedding_dim: int = 48, hidden_size: int = 96):
-        super().__init__()
-        self.embedding = nn.Embedding(vocab_size, embedding_dim)
-        self.gru = nn.GRU(embedding_dim, hidden_size, batch_first=True)
-        self.output = nn.Linear(hidden_size, vocab_size)
+# Health checks and the statistical lab never need to import PyTorch.
+# Keep the same legacy checkpoint path and load it on the first authorized request.
+synth = None
 
-    def forward(self, x):
-        embedded = self.embedding(x)
-        out, _ = self.gru(embedded)
-        return self.output(out)
-
-class Synth:
-    def __init__(self):
-        self.model: Optional[TinyLanguageNet] = None
-        self.optimizer = None
-        self.vocab = []
-        self.stoi = {}
-        self.itos = {}
-        self.steps = 0
-        self.loss = None
-        self.checkpoint_error = False
-        self.load_checkpoint()
-
-    def prepare(self, text: str):
-        chars = sorted(set(text))
-        if len(chars) < 2:
-            raise ValueError("Training text must contain at least two distinct characters.")
-        self.vocab = chars
-        self.stoi = {c:i for i,c in enumerate(chars)}
-        self.itos = {i:c for c,i in self.stoi.items()}
-        self.model = TinyLanguageNet(len(chars)).to(DEVICE)
-        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=0.003)
-        self.steps = 0
-        self.loss = None
-
-    def load_checkpoint(self):
-        if not CHECKPOINT.exists():
-            return
-        try:
-            ckpt = torch.load(CHECKPOINT, map_location=DEVICE, weights_only=False)
-            self.vocab = ckpt["vocab"]
-            self.stoi = {c:i for i,c in enumerate(self.vocab)}
-            self.itos = {i:c for c,i in self.stoi.items()}
-            self.model = TinyLanguageNet(len(self.vocab)).to(DEVICE)
-            self.model.load_state_dict(ckpt["model"])
-            self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=0.003)
-            if ckpt.get("optimizer"):
-                self.optimizer.load_state_dict(ckpt["optimizer"])
-            self.steps = ckpt.get("steps", 0)
-            self.loss = ckpt.get("loss")
-        except Exception as exc:
-            self.checkpoint_error = True
-            self.model = None
-            self.optimizer = None
-            print("Checkpoint load failed:", exc)
-
-    def save(self):
-        if self.model is None:
-            return
-        torch.save({
-            "vocab": self.vocab,
-            "model": self.model.state_dict(),
-            "optimizer": self.optimizer.state_dict(),
-            "steps": self.steps,
-            "loss": self.loss
-        }, CHECKPOINT.with_suffix(".tmp"))
-        os.replace(CHECKPOINT.with_suffix(".tmp"), CHECKPOINT)
-
-    def train(self, text: str, steps: int = 100, seq_len: int = 64, batch_size: int = 16):
-        if self.checkpoint_error:
-            raise ValueError("Legacy checkpoint failed to load. Restore a verified backup before training.")
-        if len(text) <= seq_len + 1:
-            raise ValueError(f"Training corpus needs more than {seq_len+1} characters.")
-        if self.model is None:
-            self.prepare(text)
-        elif not set(text).issubset(self.stoi):
-            raise ValueError("New characters would reset the legacy model. Existing weights preserved; use compatible text.")
-        encoded = torch.tensor([self.stoi[c] for c in text], dtype=torch.long)
-        if len(encoded) <= seq_len + 1:
-            raise ValueError(f"Training corpus needs more than {seq_len+1} characters.")
-        self.model.train()
-        for _ in range(steps):
-            starts = torch.randint(0, len(encoded)-seq_len-1, (batch_size,))
-            x = torch.stack([encoded[i:i+seq_len] for i in starts])
-            y = torch.stack([encoded[i+1:i+seq_len+1] for i in starts])
-            logits = self.model(x)
-            loss = nn.functional.cross_entropy(logits.reshape(-1, len(self.vocab)), y.reshape(-1))
-            self.optimizer.zero_grad()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-            self.optimizer.step()
-            self.steps += 1
-            self.loss = float(loss.item())
-        self.save()
-        return self.loss
-
-    @torch.no_grad()
-    def generate(self, prompt: str, max_chars: int = 300, temperature: float = 0.8):
-        if self.model is None:
-            raise ValueError("SYNTH has not been trained yet.")
-        self.model.eval()
-        prompt = "".join(c for c in prompt if c in self.stoi)
-        if not prompt:
-            prompt = self.vocab[0]
-        ids = torch.tensor([[self.stoi[c] for c in prompt]], dtype=torch.long)
-        result = list(prompt)
-        for _ in range(max_chars):
-            logits = self.model(ids[:, -128:])[:, -1, :]
-            logits = logits / max(temperature, 0.05)
-            probs = torch.softmax(logits, dim=-1)
-            next_id = torch.multinomial(probs, 1).item()
-            result.append(self.itos[next_id])
-            ids = torch.cat([ids, torch.tensor([[next_id]])], dim=1)
-        return "".join(result)
-
-synth = Synth()
+def get_synth():
+    """Must be called while holding TRAIN_LOCK."""
+    global synth
+    if synth is None:
+        from legacy_model import Synth
+        synth = Synth(CHECKPOINT)
+    return synth
 
 class TrainRequest(BaseModel):
     text: Optional[str] = Field(default=None, max_length=100000)
@@ -181,9 +70,15 @@ status();
 
 @app.get("/api/status")
 def status():
-    return {"name":"SYNTH Core 0.1","model_initialized":synth.model is not None,
-            "vocabulary_size":len(synth.vocab),"training_steps":synth.steps,
-            "last_loss":synth.loss,"checkpoint_load_failed":synth.checkpoint_error,"device":"CPU","pretrained_weights":False}
+    current = synth
+    # Do not load or train a model in a public liveness request.
+    return {"name":"SYNTH Core 0.1","model_initialized":current is not None and current.model is not None,
+            "vocabulary_size":len(current.vocab) if current is not None else 0,
+            "training_steps":current.steps if current is not None else 0,
+            "last_loss":current.loss if current is not None else None,
+            "checkpoint_load_failed":current.checkpoint_error if current is not None else False,
+            "legacy_loaded":current is not None, "checkpoint_available":CHECKPOINT.is_file(),
+            "device":"CPU","pretrained_weights":False}
 
 @app.post("/api/train", dependencies=[Depends(require_admin)])
 def train(req: TrainRequest):
@@ -194,10 +89,11 @@ def train(req: TrainRequest):
         raise HTTPException(400, "Provide training text in the request.")
     with TRAIN_LOCK:
         try:
-            loss = synth.train(text, steps=req.steps)
+            current = get_synth()
+            loss = current.train(text, steps=req.steps)
             CORPUS.with_suffix(".tmp").write_text(text, encoding="utf-8")
             os.replace(CORPUS.with_suffix(".tmp"), CORPUS)
-            return {"status":"trained","steps_total":synth.steps,"last_loss":loss,"checkpoint_saved":True}
+            return {"status":"trained","steps_total":current.steps,"last_loss":loss,"checkpoint_saved":True}
         except Exception as exc:
             raise HTTPException(400, str(exc))
 
@@ -205,7 +101,10 @@ def train(req: TrainRequest):
 def generate(req: GenerateRequest):
     try:
         with TRAIN_LOCK:
-            return {"text":synth.generate(req.prompt, req.max_chars, req.temperature)}
+            if synth is None and not CHECKPOINT.is_file():
+                raise ValueError("SYNTH has not been trained yet.")
+            return {"text":get_synth().generate(req.prompt, req.max_chars, req.temperature)}
     except Exception as exc:
         raise HTTPException(400, str(exc))
+
 

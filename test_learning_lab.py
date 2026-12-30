@@ -84,6 +84,21 @@ class ApiTests(unittest.TestCase):
         with patch.dict(os.environ,{"SYNTH_ADMIN_TOKEN":""}):
             self.assertEqual(self.client.post("/api/v2/cycle",headers=self.headers).status_code,503)
         self.assertEqual(self.client.get("/api/v2/status",headers=self.headers).status_code,200)
+    def test_private_responses_are_not_cacheable(self):
+        for method, path, payload in (
+            ("GET", "status", None),
+            ("POST", "generate", {"prompt": "the blue"}),
+            ("POST", "recall", {"query": "blue"}),
+        ):
+            args = {"headers": self.headers}
+            if payload is not None:
+                args["json"] = payload
+            response = self.client.request(method, "/api/v2/" + path, **args)
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("no-store", response.headers["Cache-Control"])
+            self.assertIn("private", response.headers["Cache-Control"])
+            self.assertIn("Authorization", response.headers["Vary"])
+
     def test_api_end_to_end(self):
         def post(path,data):
             r=self.client.post("/api/v2/"+path,json=data,headers=self.headers)
@@ -117,3 +132,4 @@ class ApiTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+

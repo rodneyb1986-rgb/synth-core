@@ -3,18 +3,21 @@ import hmac
 import os
 from pathlib import Path
 from threading import Lock
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 from learning_lab import Lab
 from postgres_lab import PostgresLab, StorageUnavailable
 
-def require_admin(authorization: str = Header(default="")):
+def require_admin(response: Response, authorization: str = Header(default="")):
     secret = os.getenv("SYNTH_ADMIN_TOKEN", "")
     if len(secret) < 24:
         raise HTTPException(503, "Configure a SYNTH_ADMIN_TOKEN of at least 24 characters.")
     if not hmac.compare_digest(authorization.encode(), ("Bearer " + secret).encode()):
         raise HTTPException(401, "Administrator token required.")
+    # Do not allow an edge cache to store operator-only data.
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Vary"] = "Authorization"
 
 class MemoryInput(BaseModel):
     note: str = Field(min_length=1, max_length=2000)
@@ -111,3 +114,4 @@ def make_router(data_dir):
         return {"continuation": invoke("generate", req.prompt)}
 
     return router
+
