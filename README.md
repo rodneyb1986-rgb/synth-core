@@ -34,3 +34,30 @@ Render free services may sleep and do not guarantee persistent local files. Veri
 
 ## Safety and deployment
 Do not expose an unrestricted training endpoint publicly in a production deployment. Add authentication, request limits, and secure storage before public use.
+
+
+## SYNTH Core 2.0 — isolated learning lab
+
+Open `/lab` for an additional CPU-only, original statistical learner. The legacy GRU and its checkpoint/corpus paths remain in place. The lab does **not** train or promote the GRU; it learns word-level transition counts from synthetic examples and tests three context lengths. It is not an LLM or general intelligence. No external model or API is used.
+
+- Three curriculum levels; promotion uses validation accuracy (40% next-token accuracy on the current synthetic tier).
+- Disjoint whole-example hash partitions for training, validation, regression gate (called "test" in API), and audit. Candidate selection uses validation loss; promotion requires lower aggregate validation and gate loss and limits per-tier gate regression. The audit set is reported only, not used for acceptance. Repeated benchmarks should not be interpreted as unbiased real-world intelligence scores.
+- One manually triggered cycle compares three bounded candidate orders, with up to 288 training examples. A hard lifetime limit of 60 trials avoids unbounded resource use; retraining cannot reset this budget.
+- SQLite transactions store accepted checkpoint snapshots, trial results, active version, and sourced user notes; rejected trials do not alter the active model. Rollback changes the active pointer only; no history is deleted. Notes are unverified and searchable, not injected into the model or used as benchmark examples.
+- Admin access: set a strong random `SYNTH_ADMIN_TOKEN` (minimum 24 characters) as a secret. The UI asks for it in memory only. Missing token disables protected operations; wrong tokens fail. Legacy train/generate now also require the bearer token, legacy training is capped at 500 steps, and incompatible vocabulary changes are refused instead of silently resetting weights. The legacy checkpoint is replaced atomically; a failed legacy checkpoint load blocks retraining.
+- Existing data: `SYNTH_DATA_DIR` defaults to the repository's data directory, unchanged from v0.1. The new `synth_lab_v2.sqlite3` is separate from `synth_checkpoint.pt` and `training.txt`. SQLite survives process restarts **only when the same files survive**. Render persistence across deploys is not guaranteed without an existing persistent volume. Before approval/deployment, verify the mount and securely copy existing files off the service. Stop if backup/persistent storage cannot be verified; do not provision paid storage without explicit authorization.
+
+### Development tests
+```
+pip install -r requirements.txt
+pip install httpx
+python -m unittest -v test_learning_lab
+```
+The standard-library test suite exercises real FastAPI requests using the test-only httpx dependency, authorization, data validation, partition isolation, 8 learning cycles, checkpoint rollback, restart persistence and rejection. It does not require torch. The legacy GRU requires torch and needs a separate full-app smoke test with a temporary data folder before deployment.
+
+### Deployment review checklist
+1. Keep the branch isolated from the Render main branch and do not enable paid previews.
+2. Verify existing checkpoint/corpus and storage mount; make a secure offline backup before any restart.
+3. Reproduce tests with production dependency versions, smoke-test full app and legacy GRU on disposable data, verify the dashboard in browser.
+4. Set the admin secret privately; check the SQLite data directory is the confirmed durable mount. Do not change or create hosting resources without approval.
+5. Only after owner approval, merge the reviewed branch; confirm Render rollout, verify status and check data preservation. Roll back code deploy if the service fails; preserve the SQLite and legacy files independently.
