@@ -1,4 +1,7 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
 fastapi==0.115.12
 uvicorn[standard]==0.34.2
-torch==2.9.0
+torch==2.9.0+cpu ; sys_platform == "linux" and platform_machine == "x86_64"
+torch==2.9.0 ; sys_platform != "linux" or platform_machine != "x86_64"
+numpy==2.4.0
 psycopg[binary]==3.2.13
